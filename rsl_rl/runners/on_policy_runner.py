@@ -30,6 +30,7 @@
 
 import time
 import os
+import json
 from collections import deque
 import statistics
 
@@ -39,6 +40,7 @@ import torch
 from rsl_rl.algorithms import PPO
 from rsl_rl.modules import ActorCritic, ActorCriticRecurrent
 from rsl_rl.env import VecEnv
+from rsl_rl.utils import RunningMeanStd
 
 
 class OnPolicyRunner:
@@ -52,6 +54,7 @@ class OnPolicyRunner:
         self.cfg=train_cfg["runner"]
         self.alg_cfg = train_cfg["algorithm"]
         self.policy_cfg = train_cfg["policy"]
+        self.train_cfg = train_cfg
         self.device = device
         self.env = env
         if self.env.num_privileged_obs is not None:
@@ -71,6 +74,13 @@ class OnPolicyRunner:
         # init storage and model
         self.alg.init_storage(self.env.num_envs, self.num_steps_per_env, [self.env.num_obs], [self.env.num_privileged_obs], [self.env.num_actions])
 
+        # observation normalizers
+        self.obs_normalizer = RunningMeanStd([self.env.num_obs]).to(device)
+        if self.env.num_privileged_obs is not None:
+            self.critic_obs_normalizer = RunningMeanStd([self.env.num_privileged_obs]).to(device)
+        else:
+            self.critic_obs_normalizer = self.obs_normalizer
+
         # Log
         self.log_dir = log_dir
         self.writer = None
@@ -84,12 +94,25 @@ class OnPolicyRunner:
         # initialize writer
         if self.log_dir is not None and self.writer is None:
             self.writer = SummaryWriter(log_dir=self.log_dir, flush_secs=10)
+            cfg_path = os.path.join(self.log_dir, 'config.json')
+            with open(cfg_path, 'w') as f:
+                json.dump(self.train_cfg, f, indent=2, default=str)
+            run_name = os.path.basename(self.log_dir)
+            cfg_text = f'**Run: {run_name}**\n\n```json\n{json.dumps(self.train_cfg, indent=2, default=str)}\n```'
+            self.writer.add_text('hyperparameters', cfg_text, 0)
         if init_at_random_ep_len:
             self.env.episode_length_buf = torch.randint_like(self.env.episode_length_buf, high=int(self.env.max_episode_length))
         obs = self.env.get_observations()
         privileged_obs = self.env.get_privileged_observations()
         critic_obs = privileged_obs if privileged_obs is not None else obs
         obs, critic_obs = obs.to(self.device), critic_obs.to(self.device)
+        self.obs_normalizer.update(obs)
+        obs = self.obs_normalizer.normalize(obs)
+        if privileged_obs is not None:
+            self.critic_obs_normalizer.update(critic_obs)
+            critic_obs = self.critic_obs_normalizer.normalize(critic_obs)
+        else:
+            critic_obs = obs
         self.alg.actor_critic.train() # switch to train mode (for dropout for example)
 
         ep_infos = []
@@ -108,6 +131,13 @@ class OnPolicyRunner:
                     obs, privileged_obs, rewards, dones, infos = self.env.step(actions)
                     critic_obs = privileged_obs if privileged_obs is not None else obs
                     obs, critic_obs, rewards, dones = obs.to(self.device), critic_obs.to(self.device), rewards.to(self.device), dones.to(self.device)
+                    self.obs_normalizer.update(obs)
+                    obs = self.obs_normalizer.normalize(obs)
+                    if privileged_obs is not None:
+                        self.critic_obs_normalizer.update(critic_obs)
+                        critic_obs = self.critic_obs_normalizer.normalize(critic_obs)
+                    else:
+                        critic_obs = obs
                     self.alg.process_env_step(rewards, dones, infos)
                     
                     if self.log_dir is not None:
@@ -135,7 +165,7 @@ class OnPolicyRunner:
             if self.log_dir is not None:
                 self.log(locals())
             if it % self.save_interval == 0:
-                self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
+                self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)), iter=it)
             ep_infos.clear()
         
         self.current_learning_iteration += num_learning_iterations
@@ -210,11 +240,13 @@ class OnPolicyRunner:
                                locs['num_learning_iterations'] - locs['it']):.1f}s\n""")
         print(log_string)
 
-    def save(self, path, infos=None):
+    def save(self, path, infos=None, iter=None):
         torch.save({
             'model_state_dict': self.alg.actor_critic.state_dict(),
             'optimizer_state_dict': self.alg.optimizer.state_dict(),
-            'iter': self.current_learning_iteration,
+            'obs_normalizer': self.obs_normalizer.state_dict(),
+            'critic_obs_normalizer': self.critic_obs_normalizer.state_dict(),
+            'iter': iter if iter is not None else self.current_learning_iteration,
             'infos': infos,
             }, path)
 
@@ -223,6 +255,10 @@ class OnPolicyRunner:
         self.alg.actor_critic.load_state_dict(loaded_dict['model_state_dict'])
         if load_optimizer:
             self.alg.optimizer.load_state_dict(loaded_dict['optimizer_state_dict'])
+        if 'obs_normalizer' in loaded_dict:
+            self.obs_normalizer.load_state_dict(loaded_dict['obs_normalizer'])
+        if 'critic_obs_normalizer' in loaded_dict:
+            self.critic_obs_normalizer.load_state_dict(loaded_dict['critic_obs_normalizer'])
         self.current_learning_iteration = loaded_dict['iter']
         return loaded_dict['infos']
 

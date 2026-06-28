@@ -44,6 +44,8 @@ class ActorCritic(nn.Module):
                         critic_hidden_dims=[256, 256, 256],
                         activation='elu',
                         init_noise_std=1.0,
+                        noise_std_min=0.01,
+                        noise_std_max=1.0,
                         **kwargs):
         if kwargs:
             print("ActorCritic.__init__ got unexpected arguments, which will be ignored: " + str([key for key in kwargs.keys()]))
@@ -83,6 +85,8 @@ class ActorCritic(nn.Module):
 
         # Action noise
         self.std = nn.Parameter(init_noise_std * torch.ones(num_actions))
+        self.noise_std_min = noise_std_min
+        self.noise_std_max = noise_std_max
         self.distribution = None
         # disable args validation for speedup
         Normal.set_default_validate_args = False
@@ -118,7 +122,7 @@ class ActorCritic(nn.Module):
 
     def update_distribution(self, observations):
         mean = self.actor(observations)
-        self.distribution = Normal(mean, mean*0. + self.std)
+        self.distribution = Normal(mean, mean*0. + self.std.clamp(self.noise_std_min, self.noise_std_max))
 
     def act(self, observations, **kwargs):
         self.update_distribution(observations)

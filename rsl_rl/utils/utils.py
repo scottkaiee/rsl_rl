@@ -29,6 +29,34 @@
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
 import torch
+import torch.nn as nn
+
+class RunningMeanStd(nn.Module):
+    def __init__(self, shape, clip=5.0):
+        super().__init__()
+        self.register_buffer('mean', torch.zeros(shape))
+        self.register_buffer('var', torch.ones(shape))
+        self.register_buffer('count', torch.zeros(1))
+        self.clip = clip
+
+    def update(self, x):
+        x = x.detach().float()
+        batch_count = x.shape[0]
+        batch_mean = x.mean(dim=0)
+        batch_var = x.var(dim=0, unbiased=False)
+        old_count = self.count.item()
+        new_count = old_count + batch_count
+        delta = batch_mean - self.mean
+        new_mean = self.mean + delta * (batch_count / new_count)
+        m_a = self.var * old_count
+        m_b = batch_var * batch_count
+        new_var = (m_a + m_b + delta ** 2 * old_count * batch_count / new_count) / new_count
+        self.mean.copy_(new_mean)
+        self.var.copy_(new_var)
+        self.count.fill_(new_count)
+
+    def normalize(self, x):
+        return ((x - self.mean) / (self.var + 1e-8).sqrt()).clamp(-self.clip, self.clip)
 
 def split_and_pad_trajectories(tensor, dones):
     """ Splits trajectories at done indices. Then concatenates them and padds with zeros up to the length og the longest trajectory.
